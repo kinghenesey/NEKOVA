@@ -1,3 +1,5 @@
+import threading
+
 from nekova.parser.nodes import (
     Program, IntegerLiteral, FloatLiteral, StringLiteral, FStringLiteral,
     BooleanLiteral, NullLiteral, ListLiteral, TupleLiteral, DictLiteral,
@@ -31,6 +33,7 @@ from nekova.parser.nodes import (
     ObserveStatement, MockStatement,
 )
 from nekova.interpreter.environment import Environment
+from nekova.interpreter.exec_state import enter_threaded_mode
 from nekova.runtime import ReturnSignal, BreakSignal, ContinueSignal
 from nekova.parser.async_nodes import (
     AsyncFunctionNode, AwaitNode, StreamThinkNode, FetchNode
@@ -114,7 +117,22 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
     # RecursionError fire first with a misleading message.
     MAX_CALL_DEPTH = 500
 
+    # Phase 29 (step 2.5): env, _global_names, _call_depth, _current_line
+    # and the _sandbox_* attributes describe "where this call stack is".
+    # They are plain attributes (fast) until a second thread is about to
+    # run code on this interpreter; _enter_threaded_mode() then makes them
+    # per-thread. See exec_state.py.
+    _threaded = False
+
+    def _enter_threaded_mode(self) -> None:
+        """Call before another thread runs code on this interpreter."""
+        enter_threaded_mode(self)
+
     def __init__(self, strict_types: bool = False, debug_ai: bool = False):
+        # The thread running the program: its execution state stays on the
+        # instance if the interpreter later goes multi-threaded.
+        self._owner_ident = threading.get_ident()
+
         # Isolate this interpreter's memory from all other instances
         from nekova.ai.memory_store import init_interpreter_memory
         init_interpreter_memory()
@@ -213,6 +231,8 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
         return self.execute(program, filepath)
 
     def execute(self, program: Program, filepath: str = None):
+        if not self._threaded:
+            self._owner_ident = threading.get_ident()
         """Execute a full NEKOVA program."""
         if filepath:
             self._current_file = filepath
@@ -863,10 +883,15 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
         results = [None] * len(node.body)
         lock = threading.Lock()
 
+        # The workers run on behalf of this thread, so they start in the
+        # scope this block is running in and share its variables.
+        self._enter_threaded_mode()
+        parent_state = self._capture_state()
+
         def run_task(index, stmt):
             """Run a single statement and capture its result."""
+            self._adopt_state(parent_state.fork())
             try:
-                # Each thread gets its own environment snapshot
                 result = self._execute_node(stmt)
                 with lock:
                     results[index] = result
@@ -3380,9 +3405,17 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
         chain = [self._resolve_route_middleware(node, expr)
                  for expr in getattr(node, "middleware", [])]
 
+        # Routes run in the scope they were declared in (lexical scope),
+        # on whichever thread serves the request - not in whatever scope
+        # the main thread happens to be in when a request arrives.
+        declared_env = self.env
+
         def handler(request: NEKOVARequest):
+            # Requests arrive on their own threads: from here on the
+            # interpreter keeps a separate scope, call depth etc. per thread
+            interpreter._enter_threaded_mode()
             # Create a child env so route body has a fresh scope
-            child_env = Environment(parent=interpreter.env)
+            child_env = Environment(parent=declared_env)
             old_env   = interpreter.env
             interpreter.env = child_env
 
@@ -3414,7 +3447,10 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
 
         registered = handler
         if chain:
-            registered = lambda request: run_chain(request, chain, handler)
+            def registered(request):
+                # middleware tasks run before `handler` does
+                interpreter._enter_threaded_mode()
+                return run_chain(request, chain, handler)
         wm._server.router.add(node.path, registered, methods=[node.method])
 
     def _call_callable_value(self, f, args: list):
@@ -4198,7 +4234,13 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
             # Infinite — run in a background daemon thread
             stop_event = threading.Event()
 
+            # The loop runs on its own thread but in the scope `every`
+            # was declared in, not whatever the main thread is doing.
+            self._enter_threaded_mode()
+            loop_state = self._capture_state()
+
             def _loop():
+                self._adopt_state(loop_state)
                 while not stop_event.is_set():
                     result = _run_body_infinite()
                     if result == "break":
