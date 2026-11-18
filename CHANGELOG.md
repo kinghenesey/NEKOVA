@@ -7,7 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Steps 1 and 2 of 5: resource-limited sandbox quotas (pulled forward from
 Phase 30 so the sandbox HTTP API in step 4 can ship safely) and router
-middleware.
+middleware. A thread-safety fix for the web server (step 2.5) came between
+steps 2 and 3.
 
 ### Added
 
@@ -61,6 +62,14 @@ middleware.
   keywords to `run_sandboxed()`. It accepted and silently ignored them before.
 - `RouteStatement` has a new `middleware` field, always a list (empty when
   there is no `with` clause), emitted by both parsers.
+- Routes and `every` loops now run in the scope they were declared in. They
+  used to run in whatever scope the main thread happened to be in, so a route
+  declared inside a task lost that task's variables once the task returned.
+- Per-thread interpreter state is switched on the first time a second thread
+  is about to run code (a route request, `autonomous parallel`, `every`).
+  Single-threaded programs are exactly as fast as before. Once it is on,
+  CPU-bound NEKOVA code runs roughly 1.7x slower (measured on a loop-heavy
+  benchmark).
 
 ### Fixed
 
@@ -88,12 +97,22 @@ middleware.
 - The hover text for `route` showed a syntax that does not exist
   (`route "/hello" get:`), and the README showed `request["body"]["message"]`,
   which raises an error. The working form is `request.body["message"]`.
+- **Concurrent web requests shared one scope.** The server runs each request
+  on its own thread but against one interpreter, so under load a request
+  could read another request's local variables, return another request's
+  value for a variable of the same name (17 of 320 requests in a threaded
+  test), and leave the interpreter's current-scope pointer corrupted for
+  every later request. Recursion depth was also added up across requests,
+  so healthy requests failed with "exceeded the maximum call depth" (79 of
+  96 in the same kind of test). The state that belongs to a call stack
+  (current scope, call depth, `global` names, current line and the
+  `sandbox` block's state) is now per-thread.
 
 Scope note: quotas cover `run_sandboxed()` and the CLI. The in-language
 `sandbox strict:` block runs inside the calling program, so it remains a
 guard rail on which operations are allowed, not a resource boundary.
 
-Tests: 1,845 → 1,989 passing (1 skipped — no fuzz regressions saved yet).
+Tests: 1,845 → 2,017 passing (1 skipped — no fuzz regressions saved yet).
 
 ## [2.1.0] — Agent System + Unified Schema
 
