@@ -3831,8 +3831,21 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
     # ── generators / yield ────────────────────────────────────
 
     def _exec_YieldStatement(self, node: YieldStatement):
-        """yield value — raises YieldSignal caught by generator machinery."""
+        """
+        yield value.
+
+        On a generator's producer thread the value goes straight to that
+        generator's queue (the thread's sink - see _NEKOVAGenerator).
+        This method is never swapped out on the interpreter: the dispatch
+        cache keeps whichever handler ran first for good, and every
+        generator shares this one interpreter. Anywhere else a yield
+        raises _YieldSignal for the caller to catch.
+        """
         value = self._execute_node(node.expression) if node.expression else None
+        sink = getattr(_generator_thread, "sink", None)
+        if sink is not None:
+            sink(value)
+            return None
         raise _YieldSignal(value)
 
     def _exec_TypedTaskStatement(self, node: TypedTaskStatement):
@@ -5151,6 +5164,13 @@ class _DBRow:
 
 # ── NEKOVA Generator Runtime ──────────────────────────────────
 
+# Set on a generator's producer thread to the function that hands a yielded
+# value to that generator's consumer. Thread-local, so any number of
+# generators - and any number of requests iterating them - can be live on
+# one interpreter without seeing each other's values.
+_generator_thread = threading.local()
+
+
 class _NEKOVAGenerator:
     """
     Truly lazy sequence produced by a generator task (one with yield).
@@ -5164,6 +5184,12 @@ class _NEKOVAGenerator:
         onto a queue.  A sentinel (_DONE) marks exhaustion.
       - The consumer (__next__) blocks on queue.get() until a value or
         the sentinel arrives.
+
+    The producer runs NEKOVA code on the interpreter at the same time as
+    the consumer (it is one value ahead), so it is a second thread on that
+    interpreter: starting one puts the interpreter in threaded mode, and
+    the producer gets an execution state of its own (scope, call depth,
+    `global` names) forked from the consumer's - see exec_state.py.
     """
 
     _DONE = object()  # sentinel
@@ -5188,11 +5214,18 @@ class _NEKOVAGenerator:
         args   = self._args
         interp = self._interp
 
+        # Runs on the consuming thread: the producer inherits where the
+        # consumer is (call depth, sandbox state) but not its scope.
+        interp._enter_threaded_mode()
+        state = interp._capture_state()
+
         def _producer():
             closure   = getattr(task, "closure_env", interp.globals)
             local_env = Environment(parent=closure)
-            prev_env  = interp.env
-            interp.env = local_env
+            state.env = local_env
+            state.global_names = set()
+            interp._adopt_state(state)
+            _generator_thread.sink = q.put   # blocks until consumer calls next()
 
             # Bind params
             params = task.params
@@ -5208,14 +5241,6 @@ class _NEKOVAGenerator:
                 elif default is not None:
                     local_env.set(pname, interp._execute_node(default))
 
-            original_yield = interp._exec_YieldStatement
-
-            def _lazy_yield(node):
-                value = interp._execute_node(node.expression) if node.expression else None
-                q.put(value)           # blocks until consumer calls next()
-
-            interp._exec_YieldStatement = _lazy_yield
-
             try:
                 for stmt in task.body:
                     try:
@@ -5227,8 +5252,6 @@ class _NEKOVAGenerator:
             except Exception:
                 pass   # generator body errors stop iteration silently
             finally:
-                interp._exec_YieldStatement = original_yield
-                interp.env = prev_env
                 q.put(_NEKOVAGenerator._DONE)   # signal exhaustion
 
         self._queue  = q
