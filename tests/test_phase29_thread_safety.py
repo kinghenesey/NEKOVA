@@ -13,6 +13,7 @@ Covers:
   - the per-thread attributes themselves             (TestPerThreadState)
   - threads the interpreter starts keep working      (TestThreadsTheInterpreterStarts)
   - routes and `every` run where they were declared  (TestScopeIsWhereYouDeclaredIt)
+  - generators' producer threads                     (TestGeneratorsAreThreadSafe)
 """
 import io
 import os
@@ -547,6 +548,201 @@ class TestScopeIsWhereYouDeclaredIt(_WebCase):
             time.sleep(0.02)
         self.assertGreaterEqual(len(it.globals.get("seen")), 3)
         self.assertEqual(set(it.globals.get("seen")), {"local-tag"})
+
+
+# ── generators: a producer thread per generator ──────────────
+
+def _finishes(fn, seconds=20):
+    """
+    Run fn() on a daemon thread. Returns (finished, result). A generator
+    bug used to show up as a program that never ends; this turns that
+    into a failed assertion instead of a hung test run.
+    """
+    box = {}
+
+    def target():
+        box["result"] = fn()
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(seconds)
+    return (not t.is_alive()), box.get("result")
+
+
+COUNT_TASK = '''
+    task count(n):
+        let i = 0
+        while i < n:
+            yield i
+            let i = i + 1
+'''
+
+
+def _gen(src):
+    """COUNT_TASK followed by `src`, each dedented on its own."""
+    return textwrap.dedent(COUNT_TASK) + textwrap.dedent(src)
+
+
+class TestGeneratorsAreThreadSafe(_WebCase):
+    """
+    A generator runs its body on a producer thread, one value ahead of
+    the loop that consumes it. That thread used to share the
+    interpreter's scope pointer with the consumer and swap
+    `_exec_YieldStatement` on the shared instance - so two generators
+    alive at once (a generator loop inside a generator loop, or two
+    requests each iterating one) stole each other's values and the
+    program never finished.
+    """
+
+    def test_a_generator_loop_inside_a_generator_loop(self):
+        finished, out = _finishes(lambda: _run(_gen('''
+            let out = []
+            for a in count(4):
+                for b in count(3):
+                    out.append(a * 10 + b)
+            show out
+        ''')))
+        self.assertTrue(finished, "two live generators deadlocked")
+        lines, err = out
+        self.assertIsNone(err)
+        self.assertEqual(lines, ["[0, 1, 2, 10, 11, 12, 20, 21, 22, 30, 31, 32]"])
+
+    def test_generators_one_after_another(self):
+        # The dispatch cache used to keep the FIRST generator's patched
+        # yield handler for the life of the interpreter, so the second
+        # generator in a program delivered its values to a dead queue
+        # and the loop waited forever.
+        finished, out = _finishes(lambda: _run(_gen('''
+            let a = []
+            for v in count(3):
+                a.append(v)
+            let b = []
+            for v in count(4):
+                b.append(v)
+            show a
+            show b
+        ''')))
+        self.assertTrue(finished, "the second generator never finished")
+        lines, err = out
+        self.assertIsNone(err)
+        self.assertEqual(lines, ["[0, 1, 2]", "[0, 1, 2, 3]"])
+
+    def test_a_generator_that_consumes_another_generator(self):
+        finished, out = _finishes(lambda: _run(_gen('''
+            task doubled(n):
+                for v in count(n):
+                    yield v * 2
+
+            let out = []
+            for d in doubled(5):
+                out.append(d)
+            show out
+        ''')))
+        self.assertTrue(finished, "a generator feeding a generator deadlocked")
+        lines, err = out
+        self.assertIsNone(err)
+        self.assertEqual(lines, ["[0, 2, 4, 6, 8]"])
+
+    def test_yield_is_never_patched_onto_the_interpreter(self):
+        it = Interpreter()
+        seen = []
+        it.globals.set("probe", lambda: seen.append(
+            "_exec_YieldStatement" in it.__dict__))
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            it.run(_parse(_gen('''
+                for v in count(4):
+                    probe()
+            ''')))
+        finally:
+            sys.stdout = old
+        self.assertEqual(seen, [False] * 4,
+                         "the interpreter instance was patched while a "
+                         "generator was producing")
+        self.assertNotIn("_exec_YieldStatement", it.__dict__)
+
+    def test_a_generator_puts_the_interpreter_in_threaded_mode(self):
+        it = Interpreter()
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            it.run(_parse(_gen("for v in count(2):\n    let x = v\n")))
+        finally:
+            sys.stdout = old
+        self.assertTrue(it._threaded)
+
+    def test_generator_locals_stay_out_of_the_consumers_scope(self):
+        lines, err = _run(_gen('''
+            let total = 0
+            for v in count(60):
+                let mine = v
+                let total = total + v
+            show total
+            show mine
+            task probe():
+                return secret
+            let secret = "consumer"
+            show probe()
+        '''))
+        self.assertIsNone(err)
+        self.assertEqual(lines, ["1770", "59", "consumer"])
+
+    def test_a_generator_reads_the_scope_it_was_defined_in(self):
+        lines, err = _run('''
+            let step = 5
+            task walk(n):
+                let i = 0
+                while i < n:
+                    yield i * step
+                    let i = i + 1
+
+            let out = []
+            for v in walk(4):
+                out.append(v)
+            show out
+        ''')
+        self.assertIsNone(err)
+        self.assertEqual(lines, ["[0, 5, 10, 15]"])
+
+    def test_the_global_scope_is_never_left_pointing_at_a_generator(self):
+        it = Interpreter()
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            it.run(_parse(_gen("for v in count(5):\n    let x = v\n")))
+        finally:
+            sys.stdout = old
+        self.assertIs(it.env, it.globals)
+
+    def test_concurrent_requests_each_iterate_their_own_generator(self):
+        app = _App(_gen('''
+            task numbers(base, n):
+                for v in count(n):
+                    yield base + v
+
+            route GET "/seq":
+                let base = int(request.get_header("x-base"))
+                let out = ""
+                for v in numbers(base, 6):
+                    let out = out + str(v) + ","
+                return text(out)
+        '''))
+
+        def expect(base):
+            want = "".join("%d," % (base + i) for i in range(6))
+            return lambda body: body == want
+
+        jobs = [("/seq", {"X-Base": str(b)}, expect(b))
+                for b in (100, 200, 300, 400, 500, 600, 700, 800)]
+        finished, out = _finishes(lambda: app.hammer(jobs, 15), seconds=60)
+        self.assertTrue(finished,
+                        "concurrent generators deadlocked the server")
+        total, bad = out
+        self.assertEqual(total, 120)
+        self.assertEqual(bad, [], "%d of %d responses contained another "
+                         "request's generator values" % (len(bad), total))
+        self.assertIs(app.interp.env, app.interp.globals)
 
 
 if __name__ == "__main__":
