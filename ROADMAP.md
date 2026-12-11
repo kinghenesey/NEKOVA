@@ -1,7 +1,7 @@
 # NEKOVA Language — Official Roadmap
 
 **Version:** 2.1.0 · Genesis  
-**Tests:** 2,017 passing (1 skipped — no fuzz regressions saved yet) · 34 test phases  
+**Tests:** 2,026 passing (1 skipped — no fuzz regressions saved yet) · 34 test phases  
 **Status:** Active development · Phase 28 complete (`schema` keyword, `agent` declarations, call-site spread) · Phase 29 in progress (steps 1-2 and 2.5 done: sandbox quotas, router middleware, thread safety)  
 **Built by:** Emmanuel King Christopher · SYNEKCOT Tech · Nigeria 🇳🇬
 
@@ -617,8 +617,11 @@ coverage) before the next begins.
    on when a second thread is about to run code. Routes and `every` loops
    run in the scope they were declared in. Single-threaded programs are
    unchanged and no slower; threaded mode costs roughly 1.7x on CPU-bound
-   code. Not done: generator producer threads still share interpreter
-   state, and global variables and usage counters are shared, not locked.
+   code. Generator producer threads now run on their own execution state
+   (also fixing a hang when a program used a second generator). Using a
+   generator now turns threaded mode on, so a program that uses one runs
+   loop-heavy code roughly 2x slower afterwards. Not done: global variables
+   and usage counters are shared, not locked.
 3. **Static file serving** — with path-traversal protection built in.
 4. **The sandbox HTTP API** — built on the router so it dogfoods
    middleware (auth, rate limiting) and on step 1's quotas.
@@ -635,7 +638,7 @@ package signing/verification (needs a key-management design first).
 
 Bytecode caching (`.nkc`) persisting compiled bytecode between runs, the
 way Python's `__pycache__` speeds up repeated execution. A public
-test-suite dashboard — "2,017 tests passing" becomes an actual trust
+test-suite dashboard — "2,026 tests passing" becomes an actual trust
 signal, not just a number, once anyone can see which phases and features
 it actually covers. (Resource-limited sandbox quotas, originally listed
 here, moved up to Phase 29 so the sandbox API can ship safely.)
@@ -651,7 +654,7 @@ here, moved up to Phase 29 so the sandbox API can ship safely.)
 | Metric | Value |
 |--------|-------|
 | Test phases | 34 |
-| Tests passing | 2,017 / 2,018 (1 skipped — no fuzz regressions saved yet) |
+| Tests passing | 2,026 / 2,027 (1 skipped — no fuzz regressions saved yet) |
 | Version | 2.1.0 |
 | PyPI package | `nekova-lang` |
 | VS Code extension | ✅ Published |
