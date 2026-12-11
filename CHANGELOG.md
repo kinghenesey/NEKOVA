@@ -66,7 +66,8 @@ steps 2 and 3.
   used to run in whatever scope the main thread happened to be in, so a route
   declared inside a task lost that task's variables once the task returned.
 - Per-thread interpreter state is switched on the first time a second thread
-  is about to run code (a route request, `autonomous parallel`, `every`).
+  is about to run code (a route request, `autonomous parallel`, `every`, or
+  the first value pulled from a generator).
   Single-threaded programs are exactly as fast as before. Once it is on,
   CPU-bound NEKOVA code runs roughly 1.7x slower (measured on a loop-heavy
   benchmark).
@@ -108,11 +109,23 @@ steps 2 and 3.
   (current scope, call depth, `global` names, current line and the
   `sandbox` block's state) is now per-thread.
 
+- **Generators broke once a second one was alive, and hung when used twice.**
+  A generator runs its body on a producer thread that shared the
+  interpreter's scope with the loop consuming it, and swapped
+  `_exec_YieldStatement` on the shared interpreter. The dispatch cache kept
+  the first generator's swapped handler for good, so a second generator in
+  the same program (one loop after another, a generator loop inside another,
+  a generator that iterates a generator, or two requests each iterating one)
+  delivered its values to a dead queue and the program never finished. The
+  yield handler is no longer swapped: a value goes to the sink of the thread
+  it is yielded on, and each producer thread gets its own scope, call depth
+  and `global` names, forked from the consumer's.
+
 Scope note: quotas cover `run_sandboxed()` and the CLI. The in-language
 `sandbox strict:` block runs inside the calling program, so it remains a
 guard rail on which operations are allowed, not a resource boundary.
 
-Tests: 1,845 → 2,017 passing (1 skipped — no fuzz regressions saved yet).
+Tests: 1,845 → 2,026 passing (1 skipped — no fuzz regressions saved yet).
 
 ## [2.1.0] — Agent System + Unified Schema
 
