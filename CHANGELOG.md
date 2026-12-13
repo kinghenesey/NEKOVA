@@ -120,12 +120,25 @@ steps 2 and 3.
   yield handler is no longer swapped: a value goes to the sink of the thread
   it is yielded on, and each producer thread gets its own scope, call depth
   and `global` names, forked from the consumer's.
+- **Copying or returning a global dict while another request writes to it
+  failed with "dictionary changed size during iteration".** `let c = cache`
+  deep-copies the dict, and `json(cache)` walks it, and either one raised
+  if another request inserted a key partway through, which showed up as a
+  500 on a healthy request. Both now repeat the read when the value changes
+  under them (up to 50 times, with a clear error if it never settles).
+  Writers are never held up and programs with one thread never take the
+  retry path. New: `nekova/interpreter/shared_state.py`.
+- **`ai_usage()` could report calls and tokens out of step.** The two totals
+  are updated one after the other, so a reader in between saw one without
+  the other. They are now updated and read under a lock.
+- Known and documented, not fixed: a read-then-write such as
+  `hits = hits + 1` on a global can lose an update when requests overlap.
 
 Scope note: quotas cover `run_sandboxed()` and the CLI. The in-language
 `sandbox strict:` block runs inside the calling program, so it remains a
 guard rail on which operations are allowed, not a resource boundary.
 
-Tests: 1,845 → 2,026 passing (1 skipped — no fuzz regressions saved yet).
+Tests: 1,845 → 2,034 passing (1 skipped — no fuzz regressions saved yet).
 
 ## [2.1.0] — Agent System + Unified Schema
 
