@@ -34,6 +34,7 @@ from nekova.parser.nodes import (
 )
 from nekova.interpreter.environment import Environment
 from nekova.interpreter.exec_state import enter_threaded_mode
+from nekova.interpreter.shared_state import copy_shared
 from nekova.runtime import ReturnSignal, BreakSignal, ContinueSignal
 from nekova.parser.async_nodes import (
     AsyncFunctionNode, AwaitNode, StreamThinkNode, FetchNode
@@ -177,6 +178,9 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
         # providers' own docs use) since NEKOVA doesn't have access
         # to a real tokenizer for every possible provider.
         self._ai_usage = {"calls": 0, "tokens": 0}
+        # calls and tokens are updated one after the other; the lock
+        # keeps a reader from seeing one without the other
+        self._ai_usage_lock = threading.Lock()
 
         # Global environment — lives for the entire program
         self.globals      = Environment()
@@ -342,10 +346,11 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
                 f"redeclared as const in the same scope."
             )
 
-        # Deep copy mutable values to prevent aliasing bugs
+        # Deep copy mutable values to prevent aliasing bugs. The value
+        # can be a global another request is writing to right now, so
+        # the copy is retried if it changes mid-walk.
         if isinstance(value, (dict, list)):
-            import copy
-            value = copy.deepcopy(value)
+            value = copy_shared(value)
 
         hint = node.type_hint  # may be None
 
@@ -511,8 +516,9 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
     def _track_ai_usage(self, prompt: str, response) -> int:
         """Record one AI call's estimated token cost and return it."""
         tokens = self._estimate_tokens(prompt) + self._estimate_tokens(response)
-        self._ai_usage["calls"]  += 1
-        self._ai_usage["tokens"] += tokens
+        with self._ai_usage_lock:
+            self._ai_usage["calls"]  += 1
+            self._ai_usage["tokens"] += tokens
         return tokens
 
     # Phase 26c: a rough, blended estimate for converting a dollar
@@ -2971,7 +2977,8 @@ class Interpreter(AsyncInterpreterMixin, ClassInterpreterMixin):
             """Cumulative {calls, tokens} across every real think()
             call so far (mock/error-fallback calls aren't counted).
             Token counts are an estimate — see _estimate_tokens."""
-            return dict(self._ai_usage)
+            with self._ai_usage_lock:
+                return dict(self._ai_usage)
         self.globals.set("ai_usage", _ai_usage)
 
         # ── Phase 26c: streaming as a first-class construct ──────
