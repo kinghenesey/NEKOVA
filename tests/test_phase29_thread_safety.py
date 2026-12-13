@@ -14,6 +14,8 @@ Covers:
   - threads the interpreter starts keep working      (TestThreadsTheInterpreterStarts)
   - routes and `every` run where they were declared  (TestScopeIsWhereYouDeclaredIt)
   - generators' producer threads                     (TestGeneratorsAreThreadSafe)
+  - shared dicts copied/serialized mid-write         (TestSharedContainersSurviveConcurrentWrites)
+  - the ai_usage() running total                     (TestUsageCounterIsLocked)
 """
 import io
 import os
@@ -743,6 +745,176 @@ class TestGeneratorsAreThreadSafe(_WebCase):
         self.assertEqual(bad, [], "%d of %d responses contained another "
                          "request's generator values" % (len(bad), total))
         self.assertIs(app.interp.env, app.interp.globals)
+
+
+# ── shared containers and the usage counter ──────────────────
+
+RACE = "dictionary changed size during iteration"
+
+
+class _FlakyDict(dict):
+    """A dict that fails the way a live dict does when another thread
+    inserts into it mid-iteration: the first `fail_times` times it is
+    walked it raises, then it behaves."""
+
+    def __init__(self, data, fail_times):
+        super().__init__(data)
+        self.fail_times = fail_times
+        self.walks = 0
+
+    def items(self):
+        self.walks += 1
+        if self.walks <= self.fail_times:
+            raise RuntimeError(RACE)
+        return super().items()
+
+    def __deepcopy__(self, memo):
+        self.walks += 1
+        if self.walks <= self.fail_times:
+            raise RuntimeError(RACE)
+        return _FlakyDict(dict(self), 0)
+
+
+class TestSharedContainersSurviveConcurrentWrites(_WebCase):
+    """
+    `let c = cache` deep-copies, and json(cache) walks the dict, while
+    other requests insert into `cache`. Python raises "dictionary
+    changed size during iteration" if the dict changes mid-walk, which
+    used to surface as a 500 on a perfectly healthy request.
+    """
+
+    def test_a_copy_retries_when_the_value_changes_underneath_it(self):
+        from nekova.interpreter.shared_state import copy_shared
+        d = _FlakyDict({"a": 1, "b": [1, 2]}, fail_times=3)
+        out = copy_shared(d)
+        self.assertEqual(dict(out), {"a": 1, "b": [1, 2]})
+        self.assertEqual(d.walks, 4)
+
+    def test_only_the_mutation_race_is_retried(self):
+        from nekova.interpreter.shared_state import retry_on_race
+        calls = []
+
+        def boom():
+            calls.append(1)
+            raise RuntimeError("something else entirely")
+
+        with self.assertRaises(RuntimeError):
+            retry_on_race(boom)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_value_that_never_settles_gives_a_clear_error(self):
+        from nekova.interpreter.shared_state import copy_shared
+        from nekova.interpreter.exceptions import NEKOVARuntimeError
+        d = _FlakyDict({"a": 1}, fail_times=10 ** 6)
+        with self.assertRaises(NEKOVARuntimeError) as cm:
+            copy_shared(d)
+        self.assertIn("kept changing", str(cm.exception))
+
+    def test_json_response_retries_a_dict_that_changes_mid_walk(self):
+        import json
+        from nekova.web.response import json_response
+        d = _FlakyDict({"a": 1, "b": 2}, fail_times=2)
+        resp = json_response(d)
+        self.assertEqual(json.loads(resp.body), {"a": 1, "b": 2})
+
+    def test_assignment_copies_a_dict_that_changes_mid_copy(self):
+        it = Interpreter()
+        it.globals.set("shared", _FlakyDict({"x": 1}, fail_times=2))
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            it.run(_parse("let c = shared\nshow c"))
+        finally:
+            sys.stdout = old
+        self.assertIn("x", buf.getvalue())
+
+    def test_requests_copy_and_serve_a_dict_other_requests_write_to(self):
+        app = _App('''
+            let cache = {}
+            let seq = 0
+            route GET "/write":
+                seq = seq + 1
+                cache["k" + str(seq)] = seq
+                return text("ok")
+            route GET "/copy":
+                let c = cache
+                return text("ok")
+            route GET "/json":
+                return json(cache)
+        ''')
+        warm = app.app.test_client()
+        for _ in range(400):
+            warm.get("/write")
+        ok = lambda body: body == "ok"
+        healthy = lambda body: '"error"' not in body
+        jobs = ([("/write", {}, ok)] * 4 + [("/copy", {}, ok)] * 3
+                + [("/json", {}, healthy)] * 3)
+        finished, out = _finishes(lambda: app.hammer(jobs, 80), seconds=90)
+        self.assertTrue(finished)
+        total, bad = out
+        self.assertEqual(total, 800)
+        self.assertEqual(bad, [], "requests failed while others wrote to "
+                         "the same dict: %r" % (bad[:1],))
+
+
+class TestUsageCounterIsLocked(_WebCase):
+    """ai_usage() reports calls and tokens together; they are updated
+    one after the other, so a reader in between saw a torn pair."""
+
+    def test_a_reader_never_sees_calls_and_tokens_out_of_step(self):
+        import time
+        it = Interpreter()
+
+        class Slow(dict):          # opens a window between the two updates
+            def __setitem__(self, k, v):
+                super().__setitem__(k, v)
+                time.sleep(0)
+
+        it._ai_usage = Slow(calls=0, tokens=0)
+        per_call = it._estimate_tokens("x" * 40) + it._estimate_tokens("y" * 40)
+        torn, crashed, stop = [], [], threading.Event()
+        ai_usage = it.globals.get("ai_usage")   # the language-level reader
+
+        def reader():
+            try:
+                while not stop.is_set():
+                    s = ai_usage()
+                    if s["tokens"] != s["calls"] * per_call:
+                        torn.append(s)
+            except Exception as e:           # never let a thread die silently
+                crashed.append(repr(e))
+
+        def writer():
+            for _ in range(300):
+                it._track_ai_usage("x" * 40, "y" * 40)
+
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            r = threading.Thread(target=reader)
+            ws = [threading.Thread(target=writer) for _ in range(4)]
+            r.start()
+            for w in ws:
+                w.start()
+            for w in ws:
+                w.join()
+            stop.set()
+            r.join()
+        finally:
+            sys.setswitchinterval(old)
+        self.assertEqual(crashed, [])
+        self.assertEqual(torn[:1], [], "a reader saw a half-updated total")
+        self.assertEqual(it._ai_usage["calls"], 1200)
+        self.assertEqual(it._ai_usage["tokens"], 1200 * per_call)
+
+    def test_ai_usage_builtin_returns_a_consistent_copy(self):
+        lines, err = _run('''
+            let r = think "hello"
+            let u = ai_usage()
+            show u["calls"]
+        ''')
+        self.assertIsNone(err)
+        self.assertEqual(lines[-1], "1")
 
 
 if __name__ == "__main__":
