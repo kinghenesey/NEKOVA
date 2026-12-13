@@ -99,7 +99,7 @@ route POST "/items":
 
 The server handles each request on its own thread, and every request gets its own scope. A variable you create in one route is invisible to a request being handled at the same time, even if both use the same name. A route runs in the scope it was declared in, so a route declared inside a task still sees that task's variables.
 
-Variables at the top of your program are shared by every request, and NEKOVA does not lock them. Reading them is fine, but if routes update the same global at the same time, do not assume the updates happen one at a time.
+Variables at the top of your program are shared by every request, and NEKOVA does not lock them. Reading one is fine, and so is copying a dict or list while other requests add to it, or returning it with `json(...)`. An update that reads a global and then writes it back, such as `hits = hits + 1`, is not safe: if two requests do it at the same time, both can read the same old value and one update is lost. Do not rely on a global as a counter across requests.
 
 A program that serves requests, or uses `autonomous parallel`, `every` or a generator, keeps separate interpreter state for each thread. That is what keeps requests apart, and it makes CPU-heavy NEKOVA code roughly 1.7 times slower in a loop-heavy benchmark, so keep heavy computation out of request handlers where you can. A program with a single thread is not affected.
 
