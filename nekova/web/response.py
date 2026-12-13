@@ -6,6 +6,8 @@
 
 import json
 from dataclasses import dataclass, field
+
+from nekova.interpreter.shared_state import retry_on_race
 from typing import Dict, Any
 
 
@@ -85,7 +87,9 @@ def json_response(data: Any, status: int = 200) -> NEKOVAResponse:
     if isinstance(data, str):
         body = data
     else:
-        body = json.dumps(data, indent=2)
+        # `data` can be a global dict other requests are writing to;
+        # indent=2 walks it in Python, so retry if it changes mid-walk
+        body = retry_on_race(json.dumps, data, indent=2)
 
     return NEKOVAResponse(
         body=body,
